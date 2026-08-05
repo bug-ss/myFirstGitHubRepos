@@ -220,8 +220,7 @@ Set `generation_name=None` to opt out.
 ### Verifying traces are written
 
 ```bash
-git clone -b claude/langchain-rate-limit-middleware-tqc75a \
-  https://github.com/bug-ss/myFirstGitHubRepos.git && cd myFirstGitHubRepos
+git clone https://github.com/bug-ss/ratelimit-fallback.git && cd ratelimit-fallback
 
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -e ".[tracing]"
