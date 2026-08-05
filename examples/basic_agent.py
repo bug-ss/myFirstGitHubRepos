@@ -74,7 +74,7 @@ def main() -> None:
         models=[
             "openrouter:openai/gpt-4o-mini",
             "openrouter:meta-llama/llama-3.3-70b-instruct",
-            "google:gemini-2.5-flash",
+            "google:gemini-flash-latest",
         ],
         # The chain is the full priority order, so ignore whatever model the
         # agent itself was configured with and always start at models[0].

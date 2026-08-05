@@ -188,13 +188,16 @@ def test_success_clears_a_previous_cooldown() -> None:
     model = FakeChatModel(name="only", error=rate_limit())
     middleware = RateLimitFallbackMiddleware([model], cooldown_seconds=300)
 
+    candidate = middleware.candidates[0]
+    assert candidate.name == "FakeChatModel:only"
+
     with pytest.raises(FakeRateLimitError):
         middleware.wrap_model_call(make_request(model), make_handler([]))
-    assert middleware._is_cooling_down("FakeChatModel:only") is True
+    assert middleware._is_cooling_down(candidate) is True
 
     model.error = None
     middleware.wrap_model_call(make_request(model), make_handler([]))
-    assert middleware._is_cooling_down("FakeChatModel:only") is False
+    assert middleware._is_cooling_down(candidate) is False
 
 
 # -- observability and retry-after -------------------------------------------
