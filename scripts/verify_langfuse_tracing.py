@@ -146,12 +146,24 @@ def main() -> None:
 
     langfuse = configure_langfuse(environment="verification")
 
-    # auth_check() returns False for bad credentials but *raises* when the host
-    # cannot be reached at all (DNS, firewall, or an egress proxy denying it) —
-    # two very different problems, so report them differently.
+    # auth_check() raises for both bad credentials and an unreachable host, which
+    # are very different problems. A langfuse ApiError carries a status_code, and a
+    # status code means the host *answered* — so use it to tell the two apart
+    # rather than blaming the network for every failure.
     try:
         authenticated = langfuse.auth_check()
     except Exception as exc:
+        status = getattr(exc, "status_code", None)
+        if status in (401, 403):
+            _fail(
+                f"Langfuse rejected these credentials (HTTP {status}).\n"
+                "      The host is reachable, so this is a key problem. Check the pair for\n"
+                "      transcription errors — the prefixes are 'pk-lf-' / 'sk-lf-', where 'lf'\n"
+                "      is a lowercase L, not the digit 1 — and that the host matches the\n"
+                "      project's region (eu / us / hipaa cloud, or your self-hosted URL)."
+            )
+        if status is not None:
+            _fail(f"Langfuse returned HTTP {status} for the auth check: {exc}")
         _fail(
             f"could not reach {os.environ['LANGFUSE_HOST']}: {type(exc).__name__}: {exc}\n"
             "      This is a network problem, not a credentials problem. If you are behind\n"
