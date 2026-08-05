@@ -8,11 +8,16 @@ https://langfuse.com/docs/observability/best-practices.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from langchain.agents import create_agent
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.tools import tool
 
 from conftest import FakeChatModel, FakeRateLimitError, FakeResponse
 from ratelimit_fallback import RateLimitFallbackMiddleware
+from ratelimit_fallback.middleware import _identity, _NamedChatModel
 from ratelimit_fallback.tracing import trace_rate_limit_event, traced_agent_run
 
 TYPE = "langfuse.observation.type"
@@ -157,3 +162,122 @@ def test_successful_generation_reports_the_model_that_served(captured_spans) -> 
     assert len(succeeded) == 1
     assert succeeded[0][MODEL] == "backup-model"
     assert "391" in succeeded[0][OUTPUT]
+
+
+# --- the run name itself, independent of Langfuse -----------------------------
+#
+# Langfuse names a generation from the run name LangChain reports for the model
+# call, so a bare callback handler pins the same thing the spans above assert —
+# without the singleton client, and cheaply enough to cover both the tool-less
+# and the tool-using agent.
+
+
+@tool
+def calculator(expression: str) -> str:
+    """Evaluate an arithmetic expression."""
+    return "391"
+
+
+class NameRecorder(BaseCallbackHandler):
+    """Records the run name of every model call, as Langfuse would read it."""
+
+    def __init__(self) -> None:
+        self.names: list[str | None] = []
+
+    def on_chat_model_start(self, serialized: Any, messages: Any, **kwargs: Any) -> None:
+        self.names.append(kwargs.get("name"))
+
+
+def _failover_agent(tools: list[Any]) -> Any:
+    """Agent whose first model always 429s, so every turn exercises failover."""
+    primary = FakeChatModel(
+        name="primary-model", error=FakeRateLimitError("429 limited", status_code=429)
+    )
+    backup = FakeChatModel(
+        name="backup-model",
+        reply="17 * 23 = 391",
+        # With tools, answer the first turn with a tool call, so the run name is
+        # asserted on the model call that follows a tool result too.
+        tool_call={"name": "calculator", "args": {"expression": "17 * 23"}} if tools else None,
+    )
+    return create_agent(
+        model=primary,
+        tools=tools,
+        middleware=[
+            RateLimitFallbackMiddleware(
+                [primary, backup], try_request_model_first=False, cooldown_seconds=0
+            )
+        ],
+    )
+
+
+def test_run_name_survives_tool_binding() -> None:
+    """Unit pin on the wrapper, so the mechanism is covered without an agent."""
+    model = FakeChatModel(name="primary-model")
+
+    # The LangChain behaviour being worked around: RunnableBinding has no
+    # bind_tools, so the call reaches the raw model and returns a fresh binding
+    # with an empty config — the run name is gone.
+    dropped = model.with_config(run_name="generate-response").bind_tools([])
+    assert dropped.config.get("run_name") is None
+
+    named = _NamedChatModel(bound=model, kwargs={}, config={"run_name": "generate-response"})
+    assert named.bind_tools([]).config["run_name"] == "generate-response"
+    assert named.bind().config["run_name"] == "generate-response"  # the tool-less path
+
+
+def test_named_model_delegates_to_the_wrapped_chat_model() -> None:
+    """``_identity`` reads through the wrapper; candidate names depend on it."""
+    model = FakeChatModel(name="primary-model")
+    named = _NamedChatModel(bound=model, kwargs={}, config={"run_name": "generate-response"})
+
+    assert named.model_name == "primary-model"
+    # A wrapper that swallowed those attributes would corrupt the candidate
+    # names in RateLimitEvent and the keys cooldowns are recorded under.
+    assert _identity(named)[1] == _identity(model)[1] == "primary-model"
+
+
+@pytest.mark.parametrize("tools", [[], [calculator]], ids=["no-tools", "with-tools"])
+def test_generation_name_is_stable_with_and_without_tools(tools: list[Any]) -> None:
+    recorder = NameRecorder()
+
+    result = _failover_agent(tools).invoke(
+        {"messages": [{"role": "user", "content": "What is 17 * 23?"}]},
+        config={"callbacks": [recorder]},
+    )
+
+    assert result["messages"][-1].content == "17 * 23 = 391"
+    assert recorder.names  # the callback must actually have fired
+    assert set(recorder.names) == {"generate-response"}
+
+
+async def test_generation_name_is_stable_with_tools_asynchronously() -> None:
+    """``awrap_model_call`` shares ``_request_for``; assert it, don't assume it."""
+    recorder = NameRecorder()
+
+    result = await _failover_agent([calculator]).ainvoke(
+        {"messages": [{"role": "user", "content": "What is 17 * 23?"}]},
+        config={"callbacks": [recorder]},
+    )
+
+    assert result["messages"][-1].content == "17 * 23 = 391"
+    assert recorder.names
+    assert set(recorder.names) == {"generate-response"}
+
+
+def test_generation_name_none_leaves_run_names_alone() -> None:
+    """Opting out must not leave the wrapper (and its name) behind."""
+    recorder = NameRecorder()
+    primary = FakeChatModel(name="primary-model")
+    agent = create_agent(
+        model=primary,
+        tools=[calculator],
+        middleware=[RateLimitFallbackMiddleware([primary], generation_name=None)],
+    )
+
+    agent.invoke(
+        {"messages": [{"role": "user", "content": "hello"}]},
+        config={"callbacks": [recorder]},
+    )
+
+    assert recorder.names == [None]
