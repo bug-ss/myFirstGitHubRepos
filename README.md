@@ -271,7 +271,11 @@ By default the LangChain integration names each generation after the model that 
 
 For a failover library that is the worst case: the name would change from trace to trace depending on which model happened to answer. So the middleware applies a stable LangChain run name (`generation_name`, default `"generate-response"`) to every model call. The actual model is still recorded, as the generation's `model` attribute, where cost and token accounting expect it.
 
+The name is applied through a binding that survives `bind_tools`. A plain `model.with_config(run_name=...)` is not enough: an agent with tools calls `bind_tools` on whatever the middleware hands back, and a stock `RunnableBinding` has no `bind_tools` of its own — the call reaches the underlying chat model, which rebinds the *raw* model with an empty config and drops the name. The middleware's binding reapplies it instead, so the name holds whether or not the agent has tools.
+
 Set `generation_name=None` to opt out.
+
+> **Upgrade note (fixed after 0.1.0).** Before this fix, `generation_name` silently had no effect once the agent had tools, so those generations were named after the model that served them. They are now all named `generate-response`. If you built Langfuse filters, dashboards or evaluators against the model-named observations a tool-using agent produced, re-point them at `generation_name` — or set `generation_name=None` to keep the old behaviour.
 
 ### What else is handled
 
@@ -293,7 +297,7 @@ cp .env.example .env      # then fill in LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_K
 python scripts/verify_langfuse_tracing.py
 ```
 
-Forces a 429, flushes, **reads the trace back from the Langfuse API**, and audits it. Expected output:
+Forces a 429 on a tool-using agent, flushes, **reads the trace back from the Langfuse API**, and audits it — including that every generation kept the stable name once tools were bound. Expected output:
 
 ```
 ok    credentials present, host=https://cloud.langfuse.com
@@ -305,7 +309,9 @@ ok    trace read back from the API (name='answer-question')
       - GENERATION   generate-response
       - EVENT        model-rate-limited
       - GENERATION   generate-response
-ok    audit passed: failover event, stable names, session/user, trace I/O
+      - TOOL         calculator
+      - GENERATION   generate-response
+ok    audit passed: failover event, every generation named 'generate-response' (with tools bound), tool call recorded, session/user, trace I/O
 
 Traces are being written. View this one:
 https://cloud.langfuse.com/project/.../traces/...

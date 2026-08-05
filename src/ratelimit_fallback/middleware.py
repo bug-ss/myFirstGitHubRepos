@@ -8,9 +8,10 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
+from langchain_core.runnables import RunnableBinding
 
 from ratelimit_fallback.errors import is_rate_limit_error, retry_after_seconds
 from ratelimit_fallback.pool import AccountStrategy, ModelPool, resolve_strategy
@@ -92,6 +93,20 @@ def _identity(model: BaseChatModel) -> tuple[str, str]:
     """Stable key for de-duplicating the agent's model against chain entries."""
     name = getattr(model, "model_name", None) or getattr(model, "model", None)
     return type(model).__name__, str(name)
+
+
+class _NamedChatModel(RunnableBinding):
+    """Binding that keeps its run name across ``bind_tools``.
+
+    ``model.with_config(run_name=...)`` alone does not survive an agent that
+    has tools: ``RunnableBinding`` does not define ``bind_tools``, so the call
+    resolves through ``__getattr__`` to the underlying chat model and returns a
+    fresh binding around the *raw* model with an empty config — dropping the
+    name, and with it the stable observation name in tracing backends.
+    """
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        return self.bound.bind_tools(tools, **kwargs).with_config(self.config)
 
 
 def _to_candidate(entry: ModelLike, account: str | None = None) -> ModelCandidate:
@@ -416,7 +431,17 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
             # whenever failover kicks in. Dashboards, evaluators and saved
             # filters key on those names, so they must stay stable; the model
             # is recorded as its own attribute either way.
-            return request.override(model=model.with_config(run_name=self.generation_name))
+            #
+            # A plain ``model.with_config(run_name=...)`` is not enough: an
+            # agent with tools calls ``bind_tools`` on whatever we hand back,
+            # and a stock RunnableBinding delegates that to the wrapped chat
+            # model, which rebinds the *raw* model with an empty config and
+            # discards the name. _NamedChatModel reapplies it instead.
+            return request.override(
+                model=_NamedChatModel(
+                    bound=model, kwargs={}, config={"run_name": self.generation_name}
+                )
+            )
         if model is request.model:
             return request
         return request.override(model=model)

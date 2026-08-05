@@ -36,6 +36,10 @@ except ImportError:
 REQUIRED = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")
 DEFAULT_HOST = "https://cloud.langfuse.com"
 
+#: The stable observation name every model call must report under, whichever
+#: model actually served it.
+GENERATION_NAME = "generate-response"
+
 
 def _fail(message: str) -> None:
     print(f"FAIL  {message}")
@@ -62,6 +66,8 @@ def _build_fakes() -> tuple[Any, Any]:
         name: str = "fake"
         error: Exception | None = None
         reply: str = "ok"
+        calls: int = 0
+        tool_call: dict[str, Any] | None = None
 
         @property
         def _llm_type(self) -> str:
@@ -72,8 +78,16 @@ def _build_fakes() -> tuple[Any, Any]:
             return self.name
 
         def _generate(self, messages: list[Any], stop: Any = None, **kwargs: Any) -> ChatResult:
+            self.calls += 1
             if self.error is not None:
                 raise self.error
+            if self.tool_call is not None and self.calls == 1:
+                message = AIMessage(
+                    content="",
+                    tool_calls=[{**self.tool_call, "id": "call-1", "type": "tool_call"}],
+                    response_metadata={"model_name": self.name},
+                )
+                return ChatResult(generations=[ChatGeneration(message=message)])
             message = AIMessage(content=self.reply, response_metadata={"model_name": self.name})
             return ChatResult(generations=[ChatGeneration(message=message)])
 
@@ -82,9 +96,33 @@ def _build_fakes() -> tuple[Any, Any]:
         ) -> ChatResult:
             return self._generate(messages, stop, **kwargs)
 
+        def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+            # What a real provider does: BaseChatModel.bind returns a binding
+            # around the *raw* model with an empty config. Returning ``self``
+            # here would make this script pass against a broken run name.
+            return self.bind(tools=tools, **kwargs)
+
     primary = FakeChatModel(name="verify-primary", error=FakeRateLimitError())
-    backup = FakeChatModel(name="verify-backup", reply="17 * 23 = 391")
+    backup = FakeChatModel(
+        name="verify-backup",
+        reply="17 * 23 = 391",
+        # Answer the first turn with a tool call, so the run is what a real
+        # agent does: tools bound to the model, and a second model call after
+        # the tool result. The tool-less shape hid a dropped run name once.
+        tool_call={"name": "calculator", "args": {"expression": "17 * 23"}},
+    )
     return primary, backup
+
+
+def _build_tool() -> Any:
+    from langchain_core.tools import tool
+
+    @tool
+    def calculator(expression: str) -> str:
+        """Evaluate an arithmetic expression."""
+        return "391"
+
+    return calculator
 
 
 # --- checks ------------------------------------------------------------------
@@ -118,13 +156,25 @@ def _audit(trace: Any) -> list[str]:
         problems.append("user_id missing")
 
     generations = [o for o in trace.observations if o.type == "GENERATION"]
-    if len(generations) < 2:
+    # Two model turns: the 429 and the retry that answered it, then the call
+    # made after the tool result — a single call, because the primary is still
+    # in Retry-After cooldown by then.
+    if len(generations) < 3:
         problems.append(
-            f"expected 2 generations (the 429 and the retry), found {len(generations)}"
+            "expected 3 generations (the 429, its retry, and the call after the "
+            f"tool result), found {len(generations)}"
         )
-    names = {g.name for g in generations}
-    if len(names) > 1:
-        problems.append(f"generation names are not stable across failover: {sorted(names)}")
+    # Not merely "all the same": a name that follows the model is stable within
+    # one trace whenever a single model serves it, so pin the exact name. This
+    # is the check the tool-less version of this script could not make.
+    wrong = sorted({str(g.name) for g in generations if g.name != GENERATION_NAME})
+    if wrong:
+        problems.append(
+            f"generations not named {GENERATION_NAME!r}: {wrong} — anything keyed on "
+            "that name (filters, dashboards, evaluators) would miss them"
+        )
+    if not any(o.type == "TOOL" for o in trace.observations):
+        problems.append("no TOOL observation — the agent's tool call never reached the trace")
     if not any(o.name == "model-rate-limited" for o in trace.observations):
         problems.append("the 429 failover event was not recorded")
 
@@ -177,12 +227,18 @@ def main() -> None:
     print("ok    authenticated against Langfuse")
 
     primary, backup = _build_fakes()
+    # Tools on purpose: binding tools rewraps the model, which is exactly where
+    # a stable generation name is easiest to lose. A tool-less agent would make
+    # the audit below assert something no real agent does.
     agent = create_agent(
         model=primary,
-        tools=[],
+        tools=[_build_tool()],
         middleware=[
             RateLimitFallbackMiddleware(
-                [primary, backup], cooldown_seconds=0, on_rate_limit=trace_rate_limit_event
+                [primary, backup],
+                cooldown_seconds=0,
+                on_rate_limit=trace_rate_limit_event,
+                generation_name=GENERATION_NAME,
             )
         ],
     )
@@ -240,7 +296,10 @@ def main() -> None:
             print(f"WARN  {problem}")
         _fail(f"trace was stored, but {len(problems)} audit check(s) failed")
 
-    print("ok    audit passed: failover event, stable names, session/user, trace I/O")
+    print(
+        f"ok    audit passed: failover event, every generation named {GENERATION_NAME!r} "
+        "(with tools bound), tool call recorded, session/user, trace I/O"
+    )
     url = langfuse.get_trace_url(trace_id=trace_id)
     print(f"\nTraces are being written. View this one:\n{url}")
 
