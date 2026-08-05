@@ -1,16 +1,21 @@
 """End-to-end check that traces actually reach Langfuse.
 
-Runs a real agent turn with a forced 429 failover, sends the trace, then
-**reads it back from the Langfuse API** and audits the result. Fake chat models
-are used, so no OpenRouter or Google key is needed — this verifies the tracing
-path only.
+Runs an agent turn with a forced HTTP 429 failover, sends the trace, then
+**reads it back from the Langfuse API** and audits what arrived.
+
+Self-contained on purpose: the fake models below mean no OpenRouter/OpenAI/
+Google key is needed and no test dependencies are required, so this verifies
+the tracing path and nothing else.
+
+    pip install -e ".[tracing]"
 
     export LANGFUSE_PUBLIC_KEY=pk-lf-...
     export LANGFUSE_SECRET_KEY=sk-lf-...
     export LANGFUSE_BASE_URL=https://cloud.langfuse.com   # or us./jp. cloud, or self-hosted
+
     python scripts/verify_langfuse_tracing.py
 
-Exits 0 if the trace was written and contains the expected observations.
+Exits 0 only if the trace was stored and passes every audit check.
 """
 
 from __future__ import annotations
@@ -19,15 +24,17 @@ import os
 import sys
 import time
 import uuid
+from typing import Any
 
 try:
     from dotenv import load_dotenv
 
-    load_dotenv()
+    load_dotenv()  # so a .env file works too
 except ImportError:
     pass
 
 REQUIRED = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")
+DEFAULT_HOST = "https://cloud.langfuse.com"
 
 
 def _fail(message: str) -> None:
@@ -35,31 +42,101 @@ def _fail(message: str) -> None:
     sys.exit(1)
 
 
+# --- fakes: stand in for a rate-limited provider and a healthy fallback -------
+
+
+class FakeRateLimitError(Exception):
+    """Shaped like ``openai.RateLimitError`` — a 429 with a Retry-After."""
+
+    def __init__(self) -> None:
+        super().__init__("429 rate limit exceeded")
+        self.response = type("R", (), {"status_code": 429, "headers": {"retry-after": "5"}})()
+
+
+def _build_fakes() -> tuple[Any, Any]:
+    from langchain_core.language_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    class FakeChatModel(BaseChatModel):
+        name: str = "fake"
+        error: Exception | None = None
+        reply: str = "ok"
+
+        @property
+        def _llm_type(self) -> str:
+            return "fake"
+
+        @property
+        def model_name(self) -> str:  # type: ignore[override]
+            return self.name
+
+        def _generate(self, messages: list[Any], stop: Any = None, **kwargs: Any) -> ChatResult:
+            if self.error is not None:
+                raise self.error
+            message = AIMessage(content=self.reply, response_metadata={"model_name": self.name})
+            return ChatResult(generations=[ChatGeneration(message=message)])
+
+        async def _agenerate(
+            self, messages: list[Any], stop: Any = None, **kwargs: Any
+        ) -> ChatResult:
+            return self._generate(messages, stop, **kwargs)
+
+    primary = FakeChatModel(name="verify-primary", error=FakeRateLimitError())
+    backup = FakeChatModel(name="verify-backup", reply="17 * 23 = 391")
+    return primary, backup
+
+
+# --- checks ------------------------------------------------------------------
+
+
 def _check_environment() -> None:
     missing = [name for name in REQUIRED if not os.environ.get(name)]
     if missing:
         _fail(
-            f"missing environment variable(s): {', '.join(missing)}. "
-            "Find them in your Langfuse project under Settings > API Keys."
+            f"missing environment variable(s): {', '.join(missing)}.\n"
+            "      Find them in your Langfuse project under Settings > API Keys."
         )
     if not (os.environ.get("LANGFUSE_BASE_URL") or os.environ.get("LANGFUSE_HOST")):
-        os.environ["LANGFUSE_BASE_URL"] = "https://cloud.langfuse.com"
-        print("note  LANGFUSE_BASE_URL not set; defaulting to https://cloud.langfuse.com")
+        os.environ["LANGFUSE_BASE_URL"] = DEFAULT_HOST
+        print(f"note  LANGFUSE_BASE_URL not set; defaulting to {DEFAULT_HOST}")
     # The SDK reads LANGFUSE_HOST; mirror BASE_URL onto it when only that is set.
     if os.environ.get("LANGFUSE_BASE_URL") and not os.environ.get("LANGFUSE_HOST"):
         os.environ["LANGFUSE_HOST"] = os.environ["LANGFUSE_BASE_URL"]
     print(f"ok    credentials present, host={os.environ['LANGFUSE_HOST']}")
 
 
+def _audit(trace: Any) -> list[str]:
+    """Return a list of problems with the stored trace; empty means it's good."""
+    problems = []
+
+    if trace.input is None or trace.output is None:
+        problems.append("trace input/output is empty — the tracing table will be unreadable")
+    if not trace.session_id:
+        problems.append("session_id missing")
+    if not trace.user_id:
+        problems.append("user_id missing")
+
+    generations = [o for o in trace.observations if o.type == "GENERATION"]
+    if len(generations) < 2:
+        problems.append(
+            f"expected 2 generations (the 429 and the retry), found {len(generations)}"
+        )
+    names = {g.name for g in generations}
+    if len(names) > 1:
+        problems.append(f"generation names are not stable across failover: {sorted(names)}")
+    if not any(o.name == "model-rate-limited" for o in trace.observations):
+        problems.append("the 429 failover event was not recorded")
+
+    return problems
+
+
 def main() -> None:
     _check_environment()
-
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tests"))
 
     from langchain.agents import create_agent
     from langfuse.langchain import CallbackHandler
 
-    from conftest import FakeChatModel, FakeRateLimitError, FakeResponse
     from ratelimit_fallback import (
         RateLimitFallbackMiddleware,
         configure_langfuse,
@@ -77,19 +154,17 @@ def main() -> None:
     except Exception as exc:
         _fail(
             f"could not reach {os.environ['LANGFUSE_HOST']}: {type(exc).__name__}: {exc}\n"
-            "      This is a network problem, not a credentials problem. If you are behind "
-            "a proxy or in a sandbox with an egress allowlist, permit the Langfuse host."
+            "      This is a network problem, not a credentials problem. If you are behind\n"
+            "      a proxy or in a sandbox with an egress allowlist, permit the Langfuse host."
         )
     if not authenticated:
-        _fail("Langfuse rejected these credentials. Check the key pair and the host region.")
+        _fail(
+            "Langfuse rejected these credentials.\n"
+            "      Check the key pair, and that the host matches the project's region."
+        )
     print("ok    authenticated against Langfuse")
 
-    rate_limit = FakeRateLimitError(
-        "429 rate limited", response=FakeResponse(429, {"retry-after": "5"})
-    )
-    primary = FakeChatModel(name="verify-primary", error=rate_limit)
-    backup = FakeChatModel(name="verify-backup", reply="17 * 23 = 391")
-
+    primary, backup = _build_fakes()
     agent = create_agent(
         model=primary,
         tools=[],
@@ -120,50 +195,42 @@ def main() -> None:
         trace_id = langfuse.get_current_trace_id()
 
     langfuse.flush()
-    print(f"ok    agent run completed and flushed (answer: {answer!r})")
+    print(f"ok    agent run completed, primary failed over to backup (answer: {answer!r})")
 
     if not trace_id:
-        _fail("no trace id was produced — the SDK did not start a trace")
+        _fail("no trace id was produced — the SDK never started a trace")
     print(f"ok    trace id {trace_id}")
 
-    # Ingestion is asynchronous; poll briefly rather than assuming it landed.
+    # Ingestion is asynchronous; poll rather than assuming it has landed.
     trace = None
+    last_error: Exception | None = None
     for attempt in range(10):
         try:
             trace = langfuse.api.trace.get(trace_id)
             break
         except Exception as exc:
-            if attempt == 9:
-                _fail(f"trace {trace_id} never became readable: {exc}")
-            time.sleep(3)
+            last_error = exc
+            if attempt < 9:
+                time.sleep(3)
+    if trace is None:
+        _fail(
+            f"trace {trace_id} was sent but never became readable after ~30s: {last_error}\n"
+            "      If auth succeeded, the write may have been dropped — check the project."
+        )
 
-    print(f"ok    trace read back from the API: name={trace.name!r}")
+    print(f"ok    trace read back from the API (name={trace.name!r})")
+    for observation in sorted(trace.observations, key=lambda o: o.start_time):
+        print(f"      - {observation.type:<12} {observation.name}")
 
-    observations = {(o.name, o.type) for o in trace.observations}
-    print(f"      observations: {sorted(observations)}")
-
-    problems = []
-    if trace.input is None or trace.output is None:
-        problems.append("trace input/output is empty")
-    generations = [o for o in trace.observations if o.type == "GENERATION"]
-    if len(generations) < 2:
-        problems.append(f"expected 2 generations (429 + retry), found {len(generations)}")
-    if len({g.name for g in generations}) > 1:
-        problems.append(f"generation names are not stable: {[g.name for g in generations]}")
-    if not any(o.name == "model-rate-limited" for o in trace.observations):
-        problems.append("the 429 failover event was not recorded")
-    if not trace.session_id:
-        problems.append("session_id missing")
-    if not trace.user_id:
-        problems.append("user_id missing")
-
+    problems = _audit(trace)
     if problems:
         for problem in problems:
             print(f"WARN  {problem}")
-        _fail(f"trace was written but {len(problems)} audit check(s) failed")
+        _fail(f"trace was stored, but {len(problems)} audit check(s) failed")
 
-    print("ok    audit passed: failover, stable names, session/user, trace I/O all present")
-    print(f"\nView it: {langfuse.get_trace_url(trace_id=trace_id)}")
+    print("ok    audit passed: failover event, stable names, session/user, trace I/O")
+    url = langfuse.get_trace_url(trace_id=trace_id)
+    print(f"\nTraces are being written. View this one:\n{url}")
 
 
 if __name__ == "__main__":

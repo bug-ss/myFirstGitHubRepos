@@ -220,10 +220,35 @@ Set `generation_name=None` to opt out.
 ### Verifying traces are written
 
 ```bash
+git clone -b claude/langchain-rate-limit-middleware-tqc75a \
+  https://github.com/bug-ss/myFirstGitHubRepos.git && cd myFirstGitHubRepos
+
+python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -e ".[tracing]"
+
+cp .env.example .env      # then fill in LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY
 python scripts/verify_langfuse_tracing.py
 ```
 
-Runs an agent turn with a forced 429, flushes, **reads the trace back from the Langfuse API**, and audits it (failover event present, generation names stable, session/user set, trace I/O non-empty). It uses fake models, so no LLM provider key is needed — it tests the tracing path alone. Prints the trace URL on success.
+Forces a 429, flushes, **reads the trace back from the Langfuse API**, and audits it. Expected output:
+
+```
+ok    credentials present, host=https://cloud.langfuse.com
+ok    authenticated against Langfuse
+ok    agent run completed, primary failed over to backup (answer: '17 * 23 = 391')
+ok    trace id 8a3ad9f148ee2cd70f654202fd59e81b
+ok    trace read back from the API (name='answer-question')
+      - AGENT        answer-question
+      - GENERATION   generate-response
+      - EVENT        model-rate-limited
+      - GENERATION   generate-response
+ok    audit passed: failover event, stable names, session/user, trace I/O
+
+Traces are being written. View this one:
+https://cloud.langfuse.com/project/.../traces/...
+```
+
+It exits non-zero with a specific message on failure, distinguishing an unreachable host from rejected credentials. Uses fake models throughout, so **no OpenRouter or Google key is required** and no dev dependencies are needed — `.[tracing]` is enough. It tests the tracing path alone.
 
 ## Development
 
