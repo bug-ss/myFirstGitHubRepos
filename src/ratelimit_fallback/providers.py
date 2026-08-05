@@ -60,7 +60,7 @@ class ModelSpec:
         provider: Canonical provider name (``"openrouter"`` or
             ``"google_ai_studio"``).
         model: Provider-side model identifier, e.g.
-            ``"anthropic/claude-sonnet-4.5"`` or ``"gemini-2.5-flash"``.
+            ``"anthropic/claude-sonnet-4.5"`` or ``"gemini-flash-latest"``.
         api_key: Explicit API key. Falls back to the provider's environment
             variable when omitted.
         base_url: Override for the provider endpoint. OpenRouter only.
@@ -115,7 +115,7 @@ def parse_model_spec(spec: str) -> ModelSpec:
 
     Args:
         spec: For example ``"openrouter:openai/gpt-4o-mini"`` or
-            ``"google:gemini-2.5-flash"``. Only the first colon is a separator,
+            ``"google:gemini-flash-latest"``. Only the first colon is a separator,
             so model identifiers containing ``/`` or ``:`` are preserved.
 
     Returns:

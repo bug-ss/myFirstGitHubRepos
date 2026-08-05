@@ -6,13 +6,14 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 
 from ratelimit_fallback.errors import is_rate_limit_error, retry_after_seconds
+from ratelimit_fallback.pool import AccountStrategy, ModelPool, resolve_strategy
 from ratelimit_fallback.providers import ModelSpec, build_chat_model, parse_model_spec
 
 if TYPE_CHECKING:
@@ -24,7 +25,13 @@ logger = logging.getLogger(__name__)
 
 #: Anything accepted as an entry in the failover chain. Quoted so the forward
 #: reference to the type-checking-only BaseChatModel import stays lazy.
-ModelLike: TypeAlias = "str | ModelSpec | BaseChatModel"
+ModelLike: TypeAlias = "str | ModelSpec | ModelPool | BaseChatModel"
+
+#: Scope over which a 429 puts credentials in cooldown. ``"route"`` cools only
+#: the model/account pair that failed; ``"account"`` cools every route using
+#: that account, which is what account-wide limiters (OpenRouter's free tier
+#: refuses *all* models once the budget is spent) actually do.
+CooldownScope: TypeAlias = 'Literal["route", "account"]'
 
 
 @dataclass(frozen=True)
@@ -38,6 +45,11 @@ class RateLimitEvent:
         attempt: 1-based index of the attempt that failed.
         error: The exception raised by the provider.
         retry_after: Seconds the provider asked us to wait, when it said.
+        account: Label of the account that was rate limited, when the failing
+            candidate came from a :class:`~ratelimit_fallback.pool.ModelPool`.
+            Never contains key material.
+        next_account: Label of the account about to be tried, when the next
+            candidate comes from a pool.
     """
 
     model_name: str
@@ -45,15 +57,26 @@ class RateLimitEvent:
     attempt: int
     error: BaseException
     retry_after: float | None
+    account: str | None = None
+    next_account: str | None = None
 
 
 @dataclass
 class ModelCandidate:
-    """One resolved position in the failover chain."""
+    """One resolved position in the failover chain.
+
+    Attributes:
+        name: Display name, unique per model/account pair.
+        spec: Spec to build the model from, for lazily-resolved candidates.
+        model: Ready-made model, or the cached result of resolving ``spec``.
+        account: Label of the account this candidate calls, for pool members.
+            ``None`` for plain single-credential entries.
+    """
 
     name: str
     spec: ModelSpec | None
     model: BaseChatModel | None
+    account: str | None = None
 
     def resolve(self) -> BaseChatModel:
         """Build the chat model on first use and cache it."""
@@ -71,19 +94,48 @@ def _identity(model: BaseChatModel) -> tuple[str, str]:
     return type(model).__name__, str(name)
 
 
-def _to_candidate(entry: ModelLike) -> ModelCandidate:
+def _to_candidate(entry: ModelLike, account: str | None = None) -> ModelCandidate:
     if isinstance(entry, str):
         spec = parse_model_spec(entry)
-        return ModelCandidate(name=spec.display_name, spec=spec, model=None)
+        return ModelCandidate(name=spec.display_name, spec=spec, model=None, account=account)
     if isinstance(entry, ModelSpec):
-        return ModelCandidate(name=entry.display_name, spec=entry, model=None)
+        return ModelCandidate(name=entry.display_name, spec=entry, model=None, account=account)
     if hasattr(entry, "invoke"):
-        return ModelCandidate(name=":".join(_identity(entry)), spec=None, model=entry)
+        return ModelCandidate(
+            name=":".join(_identity(entry)), spec=None, model=entry, account=account
+        )
     msg = (
         f"Cannot use {entry!r} as a model. Pass a 'provider:model' string, "
-        f"a ModelSpec, or a BaseChatModel instance."
+        f"a ModelSpec, a ModelPool, or a BaseChatModel instance."
     )
     raise TypeError(msg)
+
+
+@dataclass
+class _Tier:
+    """One position in the chain, holding one model's interchangeable accounts.
+
+    A plain chain entry is a tier of one. A pool is a tier of N, ordered per
+    call by its strategy — which is why rotation state lives here rather than
+    on the middleware: each pool rotates independently.
+    """
+
+    candidates: list[ModelCandidate]
+    strategy: AccountStrategy = AccountStrategy.PRIORITY
+    cursor: int = 0
+
+
+def _to_tier(entry: ModelLike, environ: Mapping[str, str] | None = None) -> _Tier:
+    if isinstance(entry, ModelPool):
+        accounts = [account.with_position(i) for i, account in enumerate(entry.accounts, start=1)]
+        return _Tier(
+            candidates=[
+                _to_candidate(route, account.label)
+                for route, account in zip(entry.routes(), accounts, strict=True)
+            ],
+            strategy=resolve_strategy(entry.strategy, environ=environ),
+        )
+    return _Tier(candidates=[_to_candidate(entry)])
 
 
 class RateLimitFallbackMiddleware(AgentMiddleware):
@@ -110,8 +162,10 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
     Args:
         models: Ordered failover chain. Entries may be ``"provider:model"``
             strings (``"openrouter:openai/gpt-4o-mini"``,
-            ``"google:gemini-2.5-flash"``), :class:`ModelSpec` instances for
-            per-model keys and parameters, or ready-made chat model instances.
+            ``"google:gemini-flash-latest"``), :class:`ModelSpec` instances for
+            per-model keys and parameters, :class:`ModelPool` instances to
+            route one model across several accounts, or ready-made chat model
+            instances.
         try_request_model_first: When ``True`` (default), the model configured
             on the agent is attempted before the chain, and the chain acts as
             pure fallback. Set to ``False`` to always start at ``models[0]``.
@@ -119,6 +173,12 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
             every candidate once.
         cooldown_seconds: How long a rate-limited model is deprioritised.
             Set to ``0`` to disable cooldown.
+        cooldown_scope: ``"route"`` (default) cools down only the model/account
+            pair that returned 429. ``"account"`` cools every route sharing
+            that account, which is what providers with account-wide limits
+            actually do — OpenRouter's free tier refuses *all* models once the
+            budget is spent, so continuing to try other models on the same key
+            just burns attempts.
         respect_retry_after: When ``True``, sleep for the provider's
             ``Retry-After`` hint before the next attempt, capped by
             ``max_retry_after_sleep``. Off by default: switching models is
@@ -132,9 +192,13 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
             naming it after whichever model served it. Failover would otherwise
             change that name from trace to trace and break dashboards and
             evaluators that target it. Set to ``None`` to leave run names alone.
+        environ: Mapping to read ``RATELIMIT_FALLBACK_STRATEGY`` from instead
+            of :data:`os.environ`, for tests. Read once, here at construction,
+            so a ``load_dotenv()`` in the entrypoint is honoured.
 
     Raises:
-        ValueError: If ``models`` is empty or ``max_attempts`` is below 1.
+        ValueError: If ``models`` is empty, ``max_attempts`` is below 1, or
+            ``cooldown_scope`` is not one of ``"route"`` / ``"account"``.
 
     Example:
         ```python
@@ -149,7 +213,7 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
                     models=[
                         "openrouter:openai/gpt-4o-mini",
                         "openrouter:meta-llama/llama-3.3-70b-instruct",
-                        "google:gemini-2.5-flash",
+                        "google:gemini-flash-latest",
                     ],
                     try_request_model_first=False,
                 )
@@ -166,10 +230,12 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
         try_request_model_first: bool = True,
         max_attempts: int | None = None,
         cooldown_seconds: float = 60.0,
+        cooldown_scope: CooldownScope = "route",
         respect_retry_after: bool = False,
         max_retry_after_sleep: float = 30.0,
         on_rate_limit: Callable[[RateLimitEvent], None] | None = None,
         generation_name: str | None = "generate-response",
+        environ: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__()
         if not models:
@@ -178,11 +244,15 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
         if max_attempts is not None and max_attempts < 1:
             msg = "max_attempts must be at least 1"
             raise ValueError(msg)
+        if cooldown_scope not in ("route", "account"):
+            msg = f"cooldown_scope must be 'route' or 'account', not {cooldown_scope!r}"
+            raise ValueError(msg)
 
-        self.candidates = [_to_candidate(entry) for entry in models]
+        self.tiers = [_to_tier(entry, environ) for entry in models]
         self.try_request_model_first = try_request_model_first
         self.max_attempts = max_attempts
         self.cooldown_seconds = max(0.0, cooldown_seconds)
+        self.cooldown_scope = cooldown_scope
         self.respect_retry_after = respect_retry_after
         self.max_retry_after_sleep = max(0.0, max_retry_after_sleep)
         self.on_rate_limit = on_rate_limit
@@ -190,60 +260,105 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
 
         self._lock = threading.Lock()
         self._cooldowns: dict[str, float] = {}
+        self._last_limited: dict[str, float] = {}
+
+    @property
+    def candidates(self) -> list[ModelCandidate]:
+        """Every candidate in the chain, flattened across pools."""
+        return [candidate for tier in self.tiers for candidate in tier.candidates]
 
     # -- cooldown bookkeeping ------------------------------------------------
 
-    def _is_cooling_down(self, name: str) -> bool:
+    def _cooldown_key(self, candidate: ModelCandidate) -> str:
+        """Key a candidate is cooled down under.
+
+        Under ``"account"`` scope every route sharing the credential cools down
+        together, which matches providers that meter the whole account rather
+        than the individual model.
+        """
+        if self.cooldown_scope == "account" and candidate.account:
+            return f"account:{candidate.account}"
+        return candidate.name
+
+    def _is_cooling_down(self, candidate: ModelCandidate) -> bool:
+        key = self._cooldown_key(candidate)
         with self._lock:
-            expiry = self._cooldowns.get(name)
+            expiry = self._cooldowns.get(key)
             if expiry is None:
                 return False
             if expiry <= time.monotonic():
-                del self._cooldowns[name]
+                del self._cooldowns[key]
                 return False
             return True
 
-    def _start_cooldown(self, name: str, retry_after: float | None) -> None:
+    def _start_cooldown(self, candidate: ModelCandidate, retry_after: float | None) -> None:
+        key = self._cooldown_key(candidate)
+        now = time.monotonic()
+        with self._lock:
+            # Recorded even when cooldown is disabled: the least-recently-limited
+            # strategy needs the timestamp regardless.
+            self._last_limited[key] = now
         if self.cooldown_seconds <= 0 and not retry_after:
             return
         duration = max(self.cooldown_seconds, retry_after or 0.0)
         with self._lock:
-            self._cooldowns[name] = time.monotonic() + duration
+            self._cooldowns[key] = now + duration
 
-    def _clear_cooldown(self, name: str) -> None:
+    def _clear_cooldown(self, candidate: ModelCandidate) -> None:
         with self._lock:
-            self._cooldowns.pop(name, None)
+            self._cooldowns.pop(self._cooldown_key(candidate), None)
 
     # -- candidate ordering --------------------------------------------------
+
+    def _order_tier(self, tier: _Tier) -> list[ModelCandidate]:
+        """Order one tier's accounts according to its strategy."""
+        candidates = tier.candidates
+        if len(candidates) == 1 or tier.strategy is AccountStrategy.PRIORITY:
+            return list(candidates)
+
+        if tier.strategy is AccountStrategy.LEAST_RECENTLY_LIMITED:
+            with self._lock:
+                last = dict(self._last_limited)
+            # Stable sort, so accounts that have never been limited keep the
+            # order they were configured in rather than being shuffled.
+            return sorted(candidates, key=lambda c: last.get(self._cooldown_key(c), 0.0))
+
+        with self._lock:
+            offset = tier.cursor
+            tier.cursor = (tier.cursor + 1) % len(candidates)
+        return [*candidates[offset:], *candidates[:offset]]
 
     def _ordered_candidates(self, request: ModelRequest) -> list[ModelCandidate]:
         """Build this call's attempt order: agent model, chain, cooled-down last."""
         candidates: list[ModelCandidate] = []
-        seen: set[tuple[str, str]] = set()
+        seen: set[tuple[str, ...]] = set()
 
         if self.try_request_model_first and request.model is not None:
             agent_model = ModelCandidate(
                 name=":".join(_identity(request.model)), spec=None, model=request.model
             )
             candidates.append(agent_model)
-            seen.add(_identity(request.model))
+            seen.add((*_identity(request.model), ""))
 
-        for candidate in self.candidates:
-            # Only already-built models can be compared by identity; specs are
-            # left lazy so an unused fallback never needs credentials.
-            if candidate.model is not None:
-                key = _identity(candidate.model)
-                if key in seen:
-                    continue
-                seen.add(key)
-            candidates.append(candidate)
+        for tier in self.tiers:
+            for candidate in self._order_tier(tier):
+                # Only already-built models can be compared by identity; specs
+                # are left lazy so an unused fallback never needs credentials.
+                # The account is part of the key, because two pool members are
+                # the same model on purpose and must not collapse into one.
+                if candidate.model is not None:
+                    key = (*_identity(candidate.model), candidate.account or "")
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                candidates.append(candidate)
 
         # Evaluate cooldown once per candidate so an expiry landing mid-sort
         # cannot drop a candidate out of both buckets.
         ready: list[ModelCandidate] = []
         cooling: list[ModelCandidate] = []
         for candidate in candidates:
-            (cooling if self._is_cooling_down(candidate.name) else ready).append(candidate)
+            (cooling if self._is_cooling_down(candidate) else ready).append(candidate)
         ordered = ready + cooling
 
         limit = self.max_attempts or len(ordered)
@@ -258,9 +373,10 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
     ) -> float:
         """Record the 429, notify observers, and return how long to sleep."""
         retry_after = retry_after_seconds(exc)
-        self._start_cooldown(candidate.name, retry_after)
+        self._start_cooldown(candidate, retry_after)
 
-        next_name = remaining[0].name if remaining else None
+        next_candidate = remaining[0] if remaining else None
+        next_name = next_candidate.name if next_candidate else None
         if next_name is None:
             logger.warning(
                 "Model %r is rate limited (attempt %d) and no fallback models remain.",
@@ -283,6 +399,8 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
                     attempt=attempt,
                     error=exc,
                     retry_after=retry_after,
+                    account=candidate.account,
+                    next_account=next_candidate.account if next_candidate else None,
                 )
             )
 
@@ -325,7 +443,7 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
                 if sleep_for := self._handle_rate_limit(candidate, remaining, attempt, exc):
                     time.sleep(sleep_for)
                 continue
-            self._clear_cooldown(candidate.name)
+            self._clear_cooldown(candidate)
             return response
 
         raise _exhausted(queue, last_error)
@@ -350,7 +468,7 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
                 if sleep_for := self._handle_rate_limit(candidate, remaining, attempt, exc):
                     await asyncio.sleep(sleep_for)
                 continue
-            self._clear_cooldown(candidate.name)
+            self._clear_cooldown(candidate)
             return response
 
         raise _exhausted(queue, last_error)

@@ -187,6 +187,10 @@ def trace_rate_limit_event(event: RateLimitEvent) -> None:
                 "retry_after_seconds": event.retry_after,
                 "chain_exhausted": event.next_model_name is None,
                 "error_type": type(event.error).__name__,
+                # Account labels, never keys — so a trace can answer "which
+                # credential is limited?" without carrying a secret.
+                "rate_limited_account": event.account,
+                "next_account": event.next_account,
             },
         )
     except Exception:  # pragma: no cover - observability must never break the app

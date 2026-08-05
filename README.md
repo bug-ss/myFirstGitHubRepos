@@ -14,7 +14,7 @@ agent = create_agent(
             models=[
                 "openrouter:openai/gpt-4o-mini",
                 "openrouter:meta-llama/llama-3.3-70b-instruct",
-                "google:gemini-2.5-flash",
+                "google:gemini-flash-latest",
             ],
             try_request_model_first=False,
         )
@@ -26,7 +26,7 @@ agent.invoke({"messages": [{"role": "user", "content": "What is 17 * 23?"}]})
 
 > Use `build_chat_model(...)` for the agent's own model rather than passing a bare `"openrouter:..."` string. LangChain's built-in string resolution routes that prefix to a separate `langchain-openrouter` package; this one reaches OpenRouter through `langchain-openai`, which you already have.
 
-When `openai/gpt-4o-mini` returns a 429, the middleware retries the same request against `llama-3.3-70b-instruct`, then `gemini-2.5-flash`. Any non-429 error propagates untouched.
+When `openai/gpt-4o-mini` returns a 429, the middleware retries the same request against `llama-3.3-70b-instruct`, then `gemini-flash-latest`. Any non-429 error propagates untouched.
 
 ## Why `wrap_model_call`, not `after_model`
 
@@ -74,7 +74,7 @@ Entries in the chain can be written three ways:
 RateLimitFallbackMiddleware(models=[
     # 1. "provider:model" string — the common case
     "openrouter:anthropic/claude-sonnet-4.5",
-    "google:gemini-2.5-flash",
+    "google:gemini-flash-latest",
 
     # 2. ModelSpec — per-model keys, endpoints and parameters
     ModelSpec(
@@ -104,18 +104,82 @@ Both `ChatOpenAI` and `ChatGoogleGenerativeAI` retry 429s internally (2 and 6 at
 ModelSpec(provider="openrouter", model="openai/gpt-4o-mini", params={"max_retries": 2})
 ```
 
+## Routing across several accounts
+
+Providers meter by **account**, not by model. OpenRouter's free tier is the clearest case: once the per-minute or per-day budget is spent it refuses *every* free model on that key, so a chain of `:free` models fails over into the same wall three times. Against an account-wide limit, the only failover that helps is switching credentials.
+
+A `ModelPool` is one model reachable through several accounts. It sits anywhere in the chain alongside ordinary entries:
+
+```python
+from ratelimit_fallback import (
+    Account, ModelPool, RateLimitFallbackMiddleware, accounts_from_env,
+)
+
+RateLimitFallbackMiddleware(
+    [
+        ModelPool(
+            "openrouter:nvidia/nemotron-nano-9b-v2:free",
+            accounts=accounts_from_env("OPENROUTER_API_KEY"),
+        ),
+        "google:gemini-flash-latest",   # different provider, different limit
+    ],
+    cooldown_scope="account",
+)
+```
+
+`accounts_from_env` reads a variable, its numbered variants, and comma-separated values, skipping gaps and dropping duplicates:
+
+```bash
+OPENROUTER_API_KEY=sk-or-v1-aaa
+OPENROUTER_API_KEY_1=sk-or-v1-bbb
+OPENROUTER_API_KEY_2=sk-or-v1-ccc
+# or, equivalently
+OPENROUTER_API_KEY="sk-or-v1-aaa,sk-or-v1-bbb,sk-or-v1-ccc"
+```
+
+Or build them explicitly, with per-account endpoints and parameters:
+
+```python
+Account(api_key=..., label="team-a", base_url=..., params={"timeout": 30})
+```
+
+Keys are treated as secrets: an account appears in logs, cooldowns and traces as its `label` (defaulting to the variable it came from, or `acct1`, `acct2`, ...) or as a one-way `fingerprint`, never as the key. Routes are named `provider:model#account`, so `RateLimitEvent.account` answers "which credential is limited?" without carrying one.
+
+### Choosing between accounts
+
+| Strategy | Behaviour |
+| --- | --- |
+| `round_robin` (default) | Rotate the starting account per call, so no one account is always first to hit the ceiling |
+| `priority` | Always try accounts in the order given — rank by cost or tier, at the price of burning a wasted 429 on the first account every call |
+| `least_recently_limited` | Prefer whichever account has gone longest without a 429; self-balancing across accounts with different quotas |
+
+Set it per pool with `ModelPool(..., strategy="priority")`, or globally for every pool:
+
+```bash
+RATELIMIT_FALLBACK_STRATEGY=least_recently_limited
+```
+
+An explicit `strategy=` wins over the environment. The variable is read when the middleware is constructed, not at import, so a `load_dotenv()` in your entrypoint is honoured.
+
+### `cooldown_scope`
+
+With `cooldown_scope="account"`, a 429 cools down **every** route using that credential, not just the model that failed — which is what an account-wide limiter actually does. Leave it at the default `"route"` when limits are genuinely per-model.
+
 ## Options
 
 | Option | Default | Behaviour |
 | --- | --- | --- |
-| `models` | — | Ordered failover chain (required) |
+| `models` | — | Ordered failover chain (required). Strings, `ModelSpec`, `ModelPool`, or chat model instances |
 | `try_request_model_first` | `True` | Try the agent's configured model before the chain; the chain acts as pure fallback. Set `False` to always start at `models[0]` |
 | `max_attempts` | every candidate | Cap on model calls per agent step |
 | `cooldown_seconds` | `60.0` | How long a 429'd model is deprioritised. `0` disables |
+| `cooldown_scope` | `"route"` | `"account"` cools every route sharing the credential — see [above](#cooldown_scope) |
 | `respect_retry_after` | `False` | Sleep for the provider's `Retry-After` hint before the next attempt |
 | `max_retry_after_sleep` | `30.0` | Upper bound on any single such sleep |
 | `on_rate_limit` | `None` | Callback receiving a `RateLimitEvent` on every 429 |
 | `generation_name` | `"generate-response"` | Stable LangChain run name for every model call, so tracing observation names don't follow the model. `None` to opt out — see [tracing](#langfuse-tracing) |
+
+> **Note on provisioning keys.** Pooling is for credentials you legitimately hold — separate team or project keys, purchased tiers, or genuinely different providers. Creating extra accounts with one provider specifically to evade that provider's per-account limits generally breaches their terms.
 
 ### Cooldown
 
@@ -149,7 +213,7 @@ The last 429 is re-raised with a note listing every model that was tried:
 
 ```
 openai.RateLimitError: Error code: 429 - rate limit exceeded
-All models were rate limited (429): openrouter:openai/gpt-4o-mini, google_ai_studio:gemini-2.5-flash
+All models were rate limited (429): openrouter:openai/gpt-4o-mini, google_ai_studio:gemini-flash-latest
 ```
 
 ## Langfuse tracing
@@ -196,7 +260,7 @@ A run whose primary model is rate limited produces:
 answer-question                (agent)       input: the user question, output: the answer
 ├─ generate-response           (generation)  model=openai/gpt-4o-mini   level=ERROR  "429"
 ├─ model-rate-limited          (event)       level=WARNING  metadata: next_model, retry_after…
-└─ generate-response           (generation)  model=gemini-2.5-flash     → the answer
+└─ generate-response           (generation)  model=gemini-flash-latest     → the answer
 ```
 
 The failover is visible as a first-class step. Without the `on_rate_limit` hook, a trace shows one successful generation and no hint that the primary model was ever limited.
