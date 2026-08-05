@@ -54,6 +54,16 @@ class FakeChatModel(BaseChatModel):
         return self._generate(messages, stop, **kwargs)
 
 
+def unwrap_model(model: Any) -> Any:
+    """Return the underlying chat model behind a ``with_config`` wrapper.
+
+    The middleware applies ``.with_config(run_name=...)`` so tracing backends
+    see a stable observation name, which means handlers receive a
+    ``RunnableBinding`` rather than the chat model itself.
+    """
+    return getattr(model, "bound", model)
+
+
 @pytest.fixture
 def rate_limited() -> FakeRateLimitError:
     return FakeRateLimitError("429 rate limit exceeded", status_code=429)

@@ -115,6 +115,7 @@ ModelSpec(provider="openrouter", model="openai/gpt-4o-mini", params={"max_retrie
 | `respect_retry_after` | `False` | Sleep for the provider's `Retry-After` hint before the next attempt |
 | `max_retry_after_sleep` | `30.0` | Upper bound on any single such sleep |
 | `on_rate_limit` | `None` | Callback receiving a `RateLimitEvent` on every 429 |
+| `generation_name` | `"generate-response"` | Stable LangChain run name for every model call, so tracing observation names don't follow the model. `None` to opt out — see [tracing](#langfuse-tracing) |
 
 ### Cooldown
 
@@ -150,6 +151,79 @@ The last 429 is re-raised with a note listing every model that was tried:
 openai.RateLimitError: Error code: 429 - rate limit exceeded
 All models were rate limited (429): openrouter:openai/gpt-4o-mini, google_ai_studio:gemini-2.5-flash
 ```
+
+## Langfuse tracing
+
+Optional observability, built on the [Langfuse LangChain integration](https://langfuse.com/integrations/frameworks/langchain):
+
+```bash
+pip install -e ".[tracing]"
+
+export LANGFUSE_PUBLIC_KEY=pk-lf-...
+export LANGFUSE_SECRET_KEY=sk-lf-...
+export LANGFUSE_BASE_URL=https://cloud.langfuse.com   # or us./jp. cloud, or self-hosted
+```
+
+```python
+from ratelimit_fallback import (
+    RateLimitFallbackMiddleware, configure_langfuse,
+    get_langfuse_handler, trace_rate_limit_event, traced_agent_run,
+)
+
+langfuse = configure_langfuse(environment="production", release="my-app@1.2.0")
+handler = get_langfuse_handler()
+
+middleware = RateLimitFallbackMiddleware(
+    models=[...],
+    on_rate_limit=trace_rate_limit_event,   # records each failover on the trace
+)
+
+with traced_agent_run("answer-question", input=question, session_id=sid, user_id=uid) as span:
+    result = agent.invoke(
+        {"messages": [{"role": "user", "content": question}]},
+        config={"callbacks": [handler]},
+    )
+    span.update(output=result["messages"][-1].content)
+
+langfuse.flush()   # short-lived scripts only; batched spans are lost without it
+```
+
+### What a trace looks like
+
+A run whose primary model is rate limited produces:
+
+```
+answer-question                (agent)       input: the user question, output: the answer
+├─ generate-response           (generation)  model=openai/gpt-4o-mini   level=ERROR  "429"
+├─ model-rate-limited          (event)       level=WARNING  metadata: next_model, retry_after…
+└─ generate-response           (generation)  model=gemini-2.5-flash     → the answer
+```
+
+The failover is visible as a first-class step. Without the `on_rate_limit` hook, a trace shows one successful generation and no hint that the primary model was ever limited.
+
+### Why the model calls aren't named after the model
+
+By default the LangChain integration names each generation after the model that served it. Langfuse's [best practices](https://langfuse.com/docs/observability/best-practices) warn against this — evaluators, dashboards and saved filters target observations *by name*, so a name that follows the model breaks the moment you switch.
+
+For a failover library that is the worst case: the name would change from trace to trace depending on which model happened to answer. So the middleware applies a stable LangChain run name (`generation_name`, default `"generate-response"`) to every model call. The actual model is still recorded, as the generation's `model` attribute, where cost and token accounting expect it.
+
+Set `generation_name=None` to opt out.
+
+### What else is handled
+
+- **Clean trace input/output** — `traced_agent_run` sets the root observation's input to the user's question rather than the raw LangGraph state dict, which is what the tracing table and evaluators read.
+- **Secret masking** — API keys (Langfuse, OpenRouter, OpenAI, Google) and email addresses are redacted from span attributes at export time via Langfuse's `mask_otel_spans` hook, so it also covers spans emitted by the LangChain instrumentation. Disable with `configure_langfuse(mask_secrets=False)`.
+- **Sessions, users, tags, environment** — set once on `traced_agent_run` and propagated to every nested observation.
+- **Never breaks the app** — `trace_rate_limit_event` swallows its own errors; a tracing failure must not take down an agent run.
+- **No import-time client** — the Langfuse client is built when `configure_langfuse()` is called, so it cannot capture the environment before your `load_dotenv()`.
+
+### Verifying traces are written
+
+```bash
+python scripts/verify_langfuse_tracing.py
+```
+
+Runs an agent turn with a forced 429, flushes, **reads the trace back from the Langfuse API**, and audits it (failover event present, generation names stable, session/user set, trace I/O non-empty). It uses fake models, so no LLM provider key is needed — it tests the tracing path alone. Prints the trace URL on success.
 
 ## Development
 

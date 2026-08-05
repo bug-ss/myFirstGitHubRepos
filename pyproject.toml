@@ -16,10 +16,13 @@ dependencies = [
 [project.optional-dependencies]
 openrouter = ["langchain-openai>=1.0"]
 google = ["langchain-google-genai>=3.0"]
-all = ["langchain-openai>=1.0", "langchain-google-genai>=3.0"]
+tracing = ["langfuse>=4.0"]
+all = ["langchain-openai>=1.0", "langchain-google-genai>=3.0", "langfuse>=4.0"]
 dev = [
     "langchain-openai>=1.0",
     "langchain-google-genai>=3.0",
+    "langfuse>=4.0",
+    "python-dotenv>=1.0",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "ruff>=0.6",

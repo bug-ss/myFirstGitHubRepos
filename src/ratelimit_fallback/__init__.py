@@ -27,9 +27,34 @@ __all__ = [
     "RateLimitEvent",
     "RateLimitFallbackMiddleware",
     "build_chat_model",
+    "configure_langfuse",
+    "get_langfuse_handler",
     "is_rate_limit_error",
     "parse_model_spec",
     "retry_after_seconds",
+    "trace_rate_limit_event",
+    "traced_agent_run",
 ]
 
 __version__ = "0.1.0"
+
+# Tracing helpers are re-exported lazily: langfuse is an optional dependency,
+# and importing it here would make the whole package require it.
+_TRACING_EXPORTS = frozenset(
+    {
+        "configure_langfuse",
+        "get_langfuse_handler",
+        "trace_rate_limit_event",
+        "traced_agent_run",
+    }
+)
+
+
+def __getattr__(name: str) -> object:
+    """Resolve tracing exports on first access."""
+    if name in _TRACING_EXPORTS:
+        from ratelimit_fallback import tracing
+
+        return getattr(tracing, name)
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

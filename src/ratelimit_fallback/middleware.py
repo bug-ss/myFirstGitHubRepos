@@ -127,6 +127,11 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
             taken because of ``respect_retry_after``.
         on_rate_limit: Callback invoked with a :class:`RateLimitEvent` on each
             429, for metrics or custom logging.
+        generation_name: LangChain run name applied to every model call, so
+            tracing backends give the call a stable observation name instead of
+            naming it after whichever model served it. Failover would otherwise
+            change that name from trace to trace and break dashboards and
+            evaluators that target it. Set to ``None`` to leave run names alone.
 
     Raises:
         ValueError: If ``models`` is empty or ``max_attempts`` is below 1.
@@ -164,6 +169,7 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
         respect_retry_after: bool = False,
         max_retry_after_sleep: float = 30.0,
         on_rate_limit: Callable[[RateLimitEvent], None] | None = None,
+        generation_name: str | None = "generate-response",
     ) -> None:
         super().__init__()
         if not models:
@@ -180,6 +186,7 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
         self.respect_retry_after = respect_retry_after
         self.max_retry_after_sleep = max(0.0, max_retry_after_sleep)
         self.on_rate_limit = on_rate_limit
+        self.generation_name = generation_name
 
         self._lock = threading.Lock()
         self._cooldowns: dict[str, float] = {}
@@ -283,9 +290,15 @@ class RateLimitFallbackMiddleware(AgentMiddleware):
             return 0.0
         return min(retry_after, self.max_retry_after_sleep)
 
-    @staticmethod
-    def _request_for(request: ModelRequest, candidate: ModelCandidate) -> ModelRequest:
+    def _request_for(self, request: ModelRequest, candidate: ModelCandidate) -> ModelRequest:
         model = candidate.resolve()
+        if self.generation_name is not None:
+            # Without this, the tracing/callback layer names each model call
+            # after the model that served it, so observation names change
+            # whenever failover kicks in. Dashboards, evaluators and saved
+            # filters key on those names, so they must stay stable; the model
+            # is recorded as its own attribute either way.
+            return request.override(model=model.with_config(run_name=self.generation_name))
         if model is request.model:
             return request
         return request.override(model=model)

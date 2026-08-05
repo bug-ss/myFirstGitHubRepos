@@ -8,7 +8,7 @@ import pytest
 from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage
 
-from conftest import FakeChatModel, FakeRateLimitError, FakeResponse
+from conftest import FakeChatModel, FakeRateLimitError, FakeResponse, unwrap_model
 from ratelimit_fallback import ModelSpec, RateLimitEvent, RateLimitFallbackMiddleware
 
 
@@ -24,7 +24,7 @@ def make_handler(calls: list[str]) -> Any:
     """Handler that records which model it was given and defers to that model."""
 
     def handler(request: ModelRequest) -> ModelResponse:
-        model = request.model
+        model = unwrap_model(request.model)
         calls.append(model.name)
         if model.error is not None:
             raise model.error
@@ -319,7 +319,7 @@ async def test_async_failover() -> None:
     calls: list[str] = []
 
     async def handler(request: ModelRequest) -> ModelResponse:
-        model = request.model
+        model = unwrap_model(request.model)
         calls.append(model.name)
         if model.error is not None:
             raise model.error
@@ -337,7 +337,7 @@ async def test_async_non_429_propagates() -> None:
     middleware = RateLimitFallbackMiddleware([primary, backup])
 
     async def handler(request: ModelRequest) -> ModelResponse:
-        raise request.model.error or ValueError("unreachable")
+        raise unwrap_model(request.model).error or ValueError("unreachable")
 
     with pytest.raises(ValueError, match="nope"):
         await middleware.awrap_model_call(make_request(primary), handler)
